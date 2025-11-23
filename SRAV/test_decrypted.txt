@@ -1,0 +1,1 @@
+"This is a secret message that decays after 10 seconds!" 

@@ -1,0 +1,3 @@
+This is a new web test file for CSED probing. Simulating original upload content.
+Add more text to reach about 116 bytes: encrypt with key, shard using toy SSS, store enc in DB.
+Final line: Test recovery should fail due to PRIME modulus loss on file entropy.
