@@ -95,7 +95,7 @@ def encrypt_file(file_path, key):
     encrypted_path = file_path + ".encrypted"
     with open(encrypted_path, "wb") as enc_file: enc_file.write(encrypted_data)
     return encrypted_path
-def shard_key(key, n=SHARD_COUNT_N, k=SHARD_THRESHOLD_K):
+def shard_key(key, file_id, n=SHARD_COUNT_N, k=SHARD_THRESHOLD_K):
     key_b64 = base64.b64encode(key).decode('utf-8')
     sss = SimpleShamirSSS(threshold=k, share_count=n)
     shares = sss.share(key_b64)
@@ -103,7 +103,8 @@ def shard_key(key, n=SHARD_COUNT_N, k=SHARD_THRESHOLD_K):
     share_list = []
     for x, y in shares:
         y_hex = hex(y) 
-        shard_filename = f"{SHARD_DIR}/shard_{x}_{os.urandom(4).hex()}.txt"
+        # FIX: Include file_id in filename to avoid collisions
+        shard_filename = f"{SHARD_DIR}/shard_{file_id}_{x}.txt"
         with open(shard_filename, "w") as f: f.write(y_hex)
         share_list.append((x, y_hex))
     return share_list
@@ -120,6 +121,8 @@ def recover_key(shares):
 # --- FINAL, INTEGRATED INGEST FUNCTION ---
 def ingest_file(filename, content_bytes, source_email="unknown@example.com"):
     """Encrypts, classifies, shards, and saves metadata."""
+    file_id = ObjectId() # FIX: Generate ID upfront
+    access_key = os.urandom(3).hex() # FIX: Generate 6-char key
     key = generate_key()
     temp_path = f"temp_{os.urandom(4).hex()}_{filename}"
     
@@ -137,20 +140,24 @@ def ingest_file(filename, content_bytes, source_email="unknown@example.com"):
         enc_path = encrypt_file(temp_path, key)
         
         # --- 3. Shard Key ---
-        shares = shard_key(key) 
+        # FIX: Pass the pre-generated file_id (converted to string)
+        shares = shard_key(key, str(file_id)) 
         
         # --- 4. ZKP Simulation ---
         zk_proof = generate_zkp_proofs(key, content_bytes)
 
         # --- 5. Save to DB ---
+        # --- 5. Save to DB ---
         doc = {
+            "_id": file_id, # FIX: Use pre-generated ID
+            "access_key": access_key, # FIX: Save the key
             "filename": filename,
             "source_email": source_email,
             "enc_path": enc_path,
             "key_shares": len(shares),
             "timestamp": datetime.now(),
             "last_access": datetime.now(),
-            "rq_score": initial_score, # <-- USE THE REAL SCORE
+            "rq_score": 100,           # <-- FIX: Start with 100% Health
             "policy": policy,          # <-- SAVE THE POLICY
             "classification_breakdown": classification["breakdown"],
             "zk_proof": zk_proof,
@@ -163,21 +170,26 @@ def ingest_file(filename, content_bytes, source_email="unknown@example.com"):
         if os.path.exists(temp_path):
             os.remove(temp_path)
 
-    print(f"Ingested file: {filename}, ID: {result.inserted_id}")
-    return result.inserted_id
+    print(f"Ingested file: {filename}, ID: {file_id}, Key: {access_key}")
+    return file_id, access_key # FIX: Return key
 
 # --- R_Q and Monitor Functions (With uniqueness=0 fix) ---
 def calculate_rq(file_doc):
-    days_idle = (datetime.now() - file_doc["last_access"]).days
-    recency = 100 * math.exp(-(days_idle / 7)) 
-    connections = min(30, file_doc.get('email_hits', 0) * 10)
-    uniqueness = 0 # <-- THE FIX
-    policy_bonus = 0
-    rq = (0.4 * recency) + (0.3 * connections) + (0.2 * uniqueness) + (0.1 * policy_bonus)
+    # Calculate idle time in HOURS (for 1-day decay cycle)
+    time_diff = datetime.now() - file_doc["last_access"]
+    hours_idle = time_diff.total_seconds() / 3600
     
-    # R_Q score should not go *above* its initial classification score
-    initial_score = file_doc.get("rq_score", 100) 
-    return min(initial_score, max(0, rq)) # Score can only go down
+    # Fast Decay: Score drops below 10 in ~24 hours
+    # formula: 100 * exp(-hours / 6)
+    recency = 100 * math.exp(-(hours_idle / 6)) 
+    
+    connections = min(30, file_doc.get('email_hits', 0) * 10)
+    uniqueness = 0 
+    policy_bonus = 0
+    rq = (0.8 * recency) + (0.1 * connections) + (0.1 * uniqueness) # Heavily weight recency
+    
+    # Ensure Score stays within 0-100 bounds
+    return min(100, max(0, rq))
 def update_access(file_id_str):
     file_id = ObjectId(file_id_str)
     files_collection.update_one(
@@ -190,7 +202,9 @@ def decay_file(file_id):
         return False
     destruction_count = 0
     if os.path.exists(SHARD_DIR):
-        shard_files = [f for f in os.listdir(SHARD_DIR) if f.startswith("shard_") and f.endswith(".txt")]
+        # FIX: Only filter shards for THIS file_id
+        target_prefix = f"shard_{file_id}_"
+        shard_files = [f for f in os.listdir(SHARD_DIR) if f.startswith(target_prefix) and f.endswith(".txt")]
         for file_to_destroy in shard_files[:SHARD_THRESHOLD_K]:
             try:
                 os.remove(os.path.join(SHARD_DIR, file_to_destroy))
@@ -233,13 +247,21 @@ def get_decrypted_file_content(file_id_str):
     if not file_doc: raise FileNotFoundError("File metadata not found in database.")
     if not file_doc["active"]: raise ValueError("File is no longer active and has been decayed.")
     if not os.path.exists(SHARD_DIR): raise FileNotFoundError("Shard directory not found.")
-    shard_files = [f for f in os.listdir(SHARD_DIR) if f.startswith("shard_") and f.endswith(".txt")]
+    
+    # FIX: Filter shards ONLY for this file
+    target_prefix = f"shard_{file_id}_"
+    shard_files = [f for f in os.listdir(SHARD_DIR) if f.startswith(target_prefix) and f.endswith(".txt")]
+    
     if len(shard_files) < SHARD_THRESHOLD_K:
         raise ValueError(f"Not enough key shares found (found {len(shard_files)}, need {SHARD_THRESHOLD_K}). File is lost.")
     shares_to_use = [] 
     try:
         for filename in shard_files[:SHARD_THRESHOLD_K]:
-            x_str = filename.split("_")[1]
+            # Format: shard_{file_id}_{x}.txt. We need x.
+            # Split by '_' gives ['shard', 'fileId', 'x.txt']
+            parts = filename.split("_")
+            x_str = parts[-1].replace(".txt", "") # Get last part
+            
             with open(os.path.join(SHARD_DIR, filename), "r") as f: y_hex = f.read()
             shares_to_use.append((int(x_str), y_hex))
     except Exception as e: raise IOError(f"Error reading shard files: {e}")
@@ -248,7 +270,8 @@ def get_decrypted_file_content(file_id_str):
     except Exception as e:
         raise ValueError(f"Key recovery failed. Shares may be corrupt or insufficient. Error: {e}")
     content_bytes = decrypt_file(file_doc["enc_path"], key)
-    return {"filename": file_doc["filename"], "data": content_bytes.decode('utf-8')}
+    # FIX: Return raw bytes for binary support (PDF/Images), do NOT decode to utf-8
+    return {"filename": file_doc["filename"], "data": content_bytes}
 
 # --- ZKP Simulation (Unchanged) ---
 def generate_zkp_proofs(key: bytes, content_bytes: bytes):

@@ -13,6 +13,21 @@ import uvicorn
 
 app = FastAPI(title="CSED (Contextual Self-Expiring Data) Server")
 
+# --- CORS Setup ---
+from fastapi.middleware.cors import CORSMiddleware
+origins = [
+    "http://localhost:5173", # Vite Dev Server
+    "http://127.0.0.1:5173"
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 # --- API Endpoints ---
 
 @app.post("/upload")
@@ -22,20 +37,29 @@ async def upload_file(file: UploadFile = File(...)):
         content = await file.read() # Read as bytes
         # 'ingest_file' will now classify this.
         # We don't have a source email, so it will use the default.
-        file_id = ingest_file(file.filename, content) 
-        return {"file_id": str(file_id), "filename": file.filename, "status": "Ingested successfully"}
+        file_id, access_key = ingest_file(file.filename, content) 
+        return {"file_id": str(file_id), "access_key": access_key, "filename": file.filename, "status": "Ingested successfully"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ingestion failed: {e}")
 
 @app.get("/read/{file_id}")
-async def read_file(file_id: str):
+@app.get("/read/{file_id}")
+async def read_file(file_id: str, key: str = ""):
     """
     Retrieves, decrypts, and returns the content of an active file.
-    This action ALSO counts as an access, updating the R_Q.
+    Requires the correct Access Key.
     """
     if not ObjectId.is_valid(file_id):
         raise HTTPException(status_code=400, detail="Invalid File ID format.")
     
+    # Verify Key BEFORE decryption
+    file_doc = files_collection.find_one({"_id": ObjectId(file_id)})
+    if not file_doc:
+        raise HTTPException(status_code=404, detail="File not found.")
+    
+    if file_doc.get("access_key") != key:
+        raise HTTPException(status_code=403, detail="Invalid Security Key. Access Denied.")
+
     try:
         # 1. Get decrypted content
         content = get_decrypted_file_content(file_id)
@@ -43,9 +67,12 @@ async def read_file(file_id: str):
         # 2. This access resets the decay timer
         update_access(file_id) 
         
-        # 3. Return the file content
-        return Response(content=content["data"], media_type="text/plain", headers={
-            "Content-Disposition": f"attachment; filename={content['filename']}"
+        # 3. Return the file content (Binary Support)
+        import mimetypes
+        media_type = mimetypes.guess_type(content["filename"])[0] or "application/octet-stream"
+        
+        return Response(content=content["data"], media_type=media_type, headers={
+            "Content-Disposition": f"inline; filename={content['filename']}"
         })
 
     except FileNotFoundError:
@@ -100,6 +127,45 @@ def list_files():
         return results
     except Exception as e:
          raise HTTPException(status_code=500, detail=f"Could not retrieve files from DB: {e}")
+
+@app.get("/shards/{file_id}")
+def get_shards(file_id: str):
+    """Returns the status of the 5 key shards for a file."""
+    if not ObjectId.is_valid(file_id):
+        raise HTTPException(status_code=400, detail="Invalid ID")
+    
+    file_doc = files_collection.find_one({"_id": ObjectId(file_id)})
+    if not file_doc:
+         raise HTTPException(status_code=404, detail="File not found")
+
+    shards = []
+    # Simulate shard health based on R_Q score
+    # Score 100-80: 5 keys
+    # Score 80-60: 4 keys
+    # Score 60-40: 3 keys (Threshold)
+    # Score 40-20: 2 keys
+    # Score < 20: 1 key
+    # Score < 10: 0 keys (Destroyed)
+    
+    rq = file_doc.get("rq_score", 100)
+    if not file_doc["active"]: rq = 0
+    
+    active_count = 0
+    if rq > 80: active_count = 5
+    elif rq > 60: active_count = 4
+    elif rq > 40: active_count = 3
+    elif rq > 20: active_count = 2
+    elif rq > 10: active_count = 1
+    
+    for i in range(1, 6):
+        status = "active" if i <= active_count else "decayed"
+        shards.append({
+            "id": i,
+            "status": status, 
+            "hash": hashlib.sha256(f"{file_id}_{i}".encode()).hexdigest()[:8] 
+        })
+        
+    return shards
 
 # --- Scheduler Setup ---
 
